@@ -3,6 +3,7 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
+import torchmetrics
 from config import get_config, get_weight_file_path
 from dataset import BilingualDataset, causal_mask
 from datasets import load_dataset
