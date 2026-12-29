@@ -117,7 +117,7 @@ def train_bpe(
     input_path: str | os.PathLike,
     vocab_size: int,
     special_tokens: list[str],
-):
+) -> tuple[dict[int, bytes], list[tuple[bytes, bytes]]]:
     merges: list[tuple[bytes, bytes]] = []  # index1, index2 => merged index
     vocab: dict[int, bytes] = {x: bytes([x]) for x in range(256)}  # index -> bytes
     max_idx = len(vocab)
@@ -129,24 +129,25 @@ def train_bpe(
     freq_table = {
         tuple(bytes([b]) for b in k.encode("utf-8")): v for k, v in token_cnt.items()
     }
+    pair_cnt = {}
+    for key, freq in freq_table.items():
+        current_pair = count_adjacent_pairs(key)
+        for pair, cnt in current_pair.items():
+            if pair not in pair_cnt:
+                pair_cnt[pair] = {"cnt": 0, "keys": set()}
+            pair_cnt[pair]["cnt"] += cnt * freq
+            pair_cnt[pair]["keys"].add(key)
+    if not pair_cnt:
+        return {}, []
+
     while len(vocab) < vocab_size:
-        pair_cnt = {}
-        for key, freq in freq_table.items():
-            current_pair = count_adjacent_pairs(key)
-            for pair, cnt in current_pair.items():
-                if pair not in pair_cnt:
-                    pair_cnt[pair] = {"cnt": 0, "keys": []}
-                pair_cnt[pair]["cnt"] += cnt * freq
-                pair_cnt[pair]["keys"].append(key)
-        if not pair_cnt:
-            break
 
         pair = max(pair_cnt, key=lambda p: (pair_cnt[p]["cnt"], p))
         new_index = len(vocab)
         vocab[new_index] = pair[0] + pair[1]
         merges.append(pair)
-
-        for key in pair_cnt[pair]["keys"]:
+        old_key_set = pair_cnt[pair]["keys"].copy()
+        for key in old_key_set:
             merged = []
             i = 0
             while i < len(key):
@@ -156,8 +157,19 @@ def train_bpe(
                 else:
                     merged.append(key[i])
                     i += 1
-
             new_key = tuple(merged)
+            old_pairs = count_adjacent_pairs(key)
+            new_pairs = count_adjacent_pairs(new_key)
+
             freq = freq_table.pop(key)
+            for old_pair, old_cnt in old_pairs.items():
+                pair_cnt[old_pair]["cnt"] -= freq * old_cnt
+                pair_cnt[old_pair]["keys"].remove(key)
+            for new_pair, new_cnt in new_pairs.items():
+                if new_pair not in pair_cnt:
+                    pair_cnt[new_pair] = {"cnt": 0, "keys": set()}
+                pair_cnt[new_pair]["cnt"] += freq * new_cnt
+                pair_cnt[new_pair]["keys"].add(new_key)
             freq_table[new_key] = freq_table.get(new_key, 0) + freq
+
     return vocab, merges
