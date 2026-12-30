@@ -1,0 +1,9 @@
+{
+  "vocab_size": 10000,
+  "num_merges": 9743,
+  "longest_token_id": 7160,
+  "longest_token": " accomplishment",
+  "longest_token_bytes": 15,
+  "training_seconds": 382.0624388935976,
+  "sampled_peak_rss_mib": 657.07421875
+}

@@ -1,13 +1,21 @@
+import argparse
+import json
 import os
 import string
+import sys
+import time
 from abc import ABC
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
-from itertools import pairwise
-from multiprocessing import Pool
+from itertools import count, pairwise
+from multiprocessing import Pool, active_children, set_start_method
+from pathlib import Path
+from threading import Event
 from typing import BinaryIO
 
+import psutil
 import regex as re
 from cs336_basics.pretokenization_example import find_chunk_boundaries
 
@@ -52,18 +60,20 @@ from cs336_basics.pretokenization_example import find_chunk_boundaries
 #         return string
 
 
+PRETOKEN_PATTERN = re.compile(r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+""")
+
+
 def pretokenize_by_chunk(
     chunk: str,
     special_tokens: list[str],
 ) -> list[str]:
-    PAT = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
     special_pattern = "|".join(
         re.escape(token)
         for token in sorted(special_tokens, key=len, reverse=True)
         if token
     )
     splits = re.split(special_pattern, chunk) if special_pattern else [chunk]
-    return [match.group() for split in splits for match in re.finditer(PAT, split)]
+    return [match.group() for split in splits for match in PRETOKEN_PATTERN.finditer(split)]
 
 
 def count_adjacent_pairs(
@@ -137,12 +147,10 @@ def train_bpe(
                 pair_cnt[pair] = {"cnt": 0, "keys": set()}
             pair_cnt[pair]["cnt"] += cnt * freq
             pair_cnt[pair]["keys"].add(key)
-    if not pair_cnt:
-        return {}, []
-
-    while len(vocab) < vocab_size:
-
+    while pair_cnt and len(vocab) < vocab_size:
         pair = max(pair_cnt, key=lambda p: (pair_cnt[p]["cnt"], p))
+        if pair_cnt[pair]["cnt"] == 0:
+            break
         new_index = len(vocab)
         vocab[new_index] = pair[0] + pair[1]
         merges.append(pair)
@@ -173,3 +181,129 @@ def train_bpe(
             freq_table[new_key] = freq_table.get(new_key, 0) + freq
 
     return vocab, merges
+
+
+def gpt2_byte_alphabet() -> list[str]:
+    # GPT-2 maps whitespace and nonprinting bytes to printable characters above U+00FF.
+    extra = count(256)
+    return [
+        chr(b) if 33 <= b <= 126 or 161 <= b <= 172 or 174 <= b <= 255 else chr(next(extra))
+        for b in range(256)
+    ]
+
+
+def save_bpe(output_path: Path, vocab: dict[int, bytes], merges: list[tuple[bytes, bytes]]) -> None:
+    alphabet = gpt2_byte_alphabet()
+
+    def encode_token(token: bytes) -> str:
+        return "".join(alphabet[b] for b in token)
+
+    token_ids = {encode_token(token): idx for idx, token in vocab.items()}
+    with (output_path / "vocab.json").open("w", encoding="utf-8") as f:
+        json.dump(token_ids, f, ensure_ascii=False, indent=2)
+    with (output_path / "merges.txt").open("w", encoding="utf-8") as f:
+        for left, right in merges:
+            f.write(f"{encode_token(left)} {encode_token(right)}\n")
+
+
+def _monitor_memory(stop: Event, start: float) -> int:
+    parent = psutil.Process()
+    peak_rss = 0
+    next_report = 10
+    while True:
+        rss = parent.memory_info().rss
+        for worker in active_children():
+            try:
+                rss += psutil.Process(worker.pid).memory_info().rss
+            except psutil.NoSuchProcess:
+                continue
+        peak_rss = max(peak_rss, rss)
+        elapsed = time.perf_counter() - start
+        if elapsed >= next_report:
+            print(
+                f"Elapsed {elapsed:.0f}s | RSS {rss / 2**20:.1f} MiB | Peak {peak_rss / 2**20:.1f} MiB",
+                file=sys.stderr,
+                flush=True,
+            )
+            next_report += 10
+        if stop.wait(0.1):
+            return max(peak_rss, parent.memory_info().rss)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train a byte-level BPE tokenizer.")
+    parser.add_argument(
+        "--input_path",
+        "--input-path",
+        required=True,
+        help="Path to the UTF-8 training text.",
+    )
+    parser.add_argument(
+        "--vocab_size",
+        "--vocab-size",
+        required=True,
+        type=int,
+        help="Target vocabulary size including special tokens.",
+    )
+    parser.add_argument(
+        "--output_path",
+        "--output-path",
+        required=True,
+        type=Path,
+        help="Directory for vocab.json, merges.txt, and stats.json.",
+    )
+    args = parser.parse_args()
+
+    special_tokens = ["<|endoftext|>"]
+    if not os.path.isfile(args.input_path):
+        parser.error(f"Training file not found: {args.input_path}")
+    if args.vocab_size < 256 + len(special_tokens):
+        parser.error(
+            "Vocabulary size must include 256 byte tokens and one special token (minimum 257)."
+        )
+
+    output = args.output_path
+    try:
+        output.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        parser.error(str(exc))
+    for name in ("vocab.json", "merges.txt", "stats.json"):
+        if (output / name).exists() and (output / name).samefile(args.input_path):
+            parser.error(f"Output would overwrite the training file: {output / name}")
+
+    stop = Event()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        start = time.perf_counter()
+        monitor = executor.submit(_monitor_memory, stop, start)
+        try:
+            vocab, merges = train_bpe(args.input_path, args.vocab_size, special_tokens)
+        finally:
+            elapsed = time.perf_counter() - start
+            stop.set()
+        peak_mib = monitor.result() / 2**20
+
+    longest_id = max(vocab, key=lambda idx: len(vocab[idx]))
+    longest = vocab[longest_id]
+    save_bpe(output, vocab, merges)
+    stats = {
+        "vocab_size": len(vocab),
+        "num_merges": len(merges),
+        "longest_token_id": longest_id,
+        "longest_token": longest.decode("utf-8", errors="backslashreplace"),
+        "longest_token_bytes": len(longest),
+        "training_seconds": elapsed,
+        "sampled_peak_rss_mib": peak_mib,
+    }
+    with (output / "stats.json").open("w", encoding="utf-8") as f:
+        json.dump(stats, f, ensure_ascii=False, indent=2)
+
+    print(f"Trained a vocabulary of {len(vocab)} tokens with {len(merges)} merges.")
+    print(f"Longest token (ID {longest_id}, {len(longest)} bytes): {stats['longest_token']!r}")
+    print(f"Training time: {elapsed:.2f}s | Sampled peak RSS including workers: {peak_mib:.1f} MiB")
+    print(f"Saved results to {output}")
+
+
+if __name__ == "__main__":
+    # Avoid forking while the memory monitor thread is running.
+    set_start_method("spawn")
+    main()

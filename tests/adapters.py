@@ -7,6 +7,8 @@ from typing import Any, BinaryIO, IO
 import numpy.typing as npt
 import torch
 from cs336_basics.bpe import train_bpe
+from cs336_basics.model import EmbeddingBlock, LinearBlock
+from cs336_basics.tokenizer import BPETokenizer
 from jaxtyping import Bool, Float, Int
 from torch import Tensor
 
@@ -29,8 +31,9 @@ def run_linear(
     Returns:
         Float[Tensor, "... d_out"]: The transformed output of your linear module.
     """
-
-    raise NotImplementedError
+    linear = LinearBlock(d_in, d_out)
+    linear.load_state_dict({"W": weights})
+    return linear(in_features)
 
 
 def run_embedding(
@@ -52,7 +55,9 @@ def run_embedding(
         Float[Tensor, "... d_model"]: Batch of embeddings returned by your Embedding layer.
     """
 
-    raise NotImplementedError
+    embedding_block = EmbeddingBlock(vocab_size, d_model)
+    embedding_block.load_state_dict({"embedding": weights})
+    return embedding_block(token_ids)
 
 
 def run_swiglu(
@@ -562,7 +567,7 @@ def get_tokenizer(
     Returns:
         A BPE tokenizer that uses the provided vocab, merges, and special tokens.
     """
-    raise NotImplementedError
+    return BPETokenizer(vocab, merges, special_tokens)
 
 
 def run_train_bpe(
